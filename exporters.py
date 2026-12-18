@@ -23,12 +23,13 @@ LABELS = {
     "private_other": "Private Other",
     "total_swap": "Swap PSS",
     "cpu_percent": "CPU",
+    "cpu_norm": "CPU 规范化",
     "battery_temp": "电池温度",
     "battery_level": "电量",
 }
 
 UNITS = dict.fromkeys(MEM_KEYS, "MB")
-UNITS.update({"cpu_percent": "%", "battery_temp": "℃", "battery_level": "%"})
+UNITS.update({"cpu_percent": "%", "cpu_norm": "%", "battery_temp": "℃", "battery_level": "%"})
 
 
 def compute_stats(values):

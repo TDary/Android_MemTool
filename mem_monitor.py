@@ -7,6 +7,13 @@
 内存指标取自 `dumpsys meminfo <package>` 的 App Summary 区块，主要字段（单位 KB）：
     total_pss / total_rss / total_swap
     java_heap / native_heap / code / stack / graphics / private_other / system
+
+CPU 指标（单核 = 100%，多线程可超过 100%）：
+    cpu_percent  未规范化 CPU 利用率 = 进程（含同名子进程、全部线程）的 CPU 时间增量 / 采样间隔，
+                 与 top、dumpsys cpuinfo、Android Studio 的口径一致
+    cpu_norm     规范化 CPU 利用率 = cpu_percent ×（各核当前频率之和 / 各核最高频率之和），
+                 与 PerfDog 的 CPU Usage (Normalized) 同口径；采样间隔内分片读取频率并按 CPU 时间加权。
+                 设备不开放频率节点时为 NaN（未测得）
 """
 
 import math
@@ -25,10 +32,13 @@ MEM_KEYS = [
 ]
 
 # 扩展指标字段（CPU/电池）
-EXT_KEYS = ["cpu_percent", "battery_temp", "battery_level"]
+EXT_KEYS = ["cpu_percent", "cpu_norm", "battery_temp", "battery_level"]
 
 # 全部采集字段（CSV/XLSX 导出用）
 ALL_KEYS = MEM_KEYS + EXT_KEYS
+
+# 缺失即代表「未测得」的指标：不能像内存字段那样补成 0
+CPU_KEYS = frozenset({"cpu_percent", "cpu_norm"})
 
 # 解析结果里的数值字段（单位 KB）
 _APP_SUMMARY_PATTERNS = {
@@ -206,17 +216,22 @@ class MemMonitor:
     def start_stream(self):
         """启动设备端循环采样：整个监控会话只占用一个 adb 进程。
 
-        设备端每帧循环执行：dumpsys meminfo -> /proc/<pid>/stat + uptime -> 电池，
-        各段以 __CPU_END__ / __BAT_END__ / __FRAME_END__ 标记行分隔，
+        设备端每帧循环执行：[按截止时间切片读取 CPU 与各核频率] -> dumpsys meminfo
+        -> /proc/<pid>/stat + uptime + 频率 -> 电池。每段 CPU 样本以 __CPU_END__ 结束，
+        其后的 __FREQ_END__ 行是各核频率快照；帧以 __BAT_END__ / __FRAME_END__ 结束。
         PC 端通过 read_sample 流式读取，避免每次采样都新建进程。
         """
         self.reset_deltas()
         package = validate_package(self.package)
         interval = validate_interval(self.interval)
         self.stop_stream()
-        # pidof 的精确查找会漏掉 : 子进程。仅在启动时探测 ps 格式；旧版 toolbox
+        # 采样间隔以整百分秒交给设备端：按截止时间切片，分片自身的开销不会拉长帧时长。
+        # 每片约 0.25 秒；间隔较长时放宽片长，保证每帧至多 12 片。
+        total = max(1, round(interval * 100))
+        step = max(25, -(-total // 12))
+        # pidof 的精确查找会漏掉 : 子进程。仅在每帧探测一次 ps 格式；旧版 toolbox
         # 的默认 ps 输出为 USER PID ... NAME。不为设备上每个进程再创建 cat/tr 进程。
-        script = f'pkg="{package}"; interval={interval};\n' + r'''
+        script = f'pkg="{package}"; total={total}; step={step};\n' + r'''
 modern=0
 if ps -A -o PID,NAME 2>/dev/null | { read -r a b && [ "$a $b" = "PID NAME" ]; }; then
     list_procs() { ps -A -o PID,NAME; }
@@ -224,24 +239,76 @@ if ps -A -o PID,NAME 2>/dev/null | { read -r a b && [ "$a $b" = "PID NAME" ]; };
 else
     list_procs() { ps; }
 fi
-while true; do
-    dumpsys meminfo "$pkg"
-    echo __DUMP_END__
+# 每段样本有多行输出：优先用 shell 内建的 print，不为每一行派生 printf 进程
+if type print >/dev/null 2>&1; then
+    emit() { print -r -- "$1"; }
+else
+    emit() { printf '%s\n' "$1"; }
+fi
+# 与目标包名同名的全部进程（主进程与 : 子进程），每帧刷新一次
+match_pids() {
     list_procs | while read -r first second rest; do
         if [ "$modern" = 1 ]; then pid=$first; name=$second
         else pid=$second; name=${rest##*[[:space:]]}; fi
         case "$pid" in ''|*[!0-9]*) continue;; esac
-        case "$name" in "$pkg"|"$pkg":*)
-            if IFS= read -r stat 2>/dev/null <"/proc/$pid/stat"; then
-                printf '%s __STAT_END__\n' "$stat"
-            fi;;
-        esac
+        case "$name" in "$pkg"|"$pkg":*) echo "$pid";; esac
     done
-    uptime=''; IFS= read -r uptime </proc/uptime
-    printf '%s __CPU_END__\n' "$uptime"
+}
+# /proc/uptime 第一个字段换算为整百分秒；去掉前导零，避免 08、09 被当成八进制数
+read_clock() {
+    IFS= read -r up </proc/uptime
+    up=${up%% *}
+    case "$up" in [0-9]*.[0-9][0-9]) ;; *) up=0.00;; esac
+    frac=${up#*.}; frac=${frac#0}
+    clock=$(( ${up%.*} * 100 + frac ))
+}
+# 各核当前频率之和与最高频率之和。离线核心按 0 计；一个核心都读不到、或读到的
+# 当前频率全为 0（个别内核在空闲时如此上报）时不输出，PC 端据此把规范化 CPU
+# 记为未测得，而不是 0
+emit_freq() {
+    cur=0; top=0; seen=0
+    for dir in /sys/devices/system/cpu/cpu[0-9]*; do
+        IFS= read -r f <"$dir/cpufreq/scaling_cur_freq" 2>/dev/null || f=
+        IFS= read -r m <"$dir/cpufreq/cpuinfo_max_freq" 2>/dev/null || m=
+        case "$f" in ''|*[!0-9]*) continue;; esac
+        case "$m" in ''|*[!0-9]*) continue;; esac
+        cur=$((cur + f)); top=$((top + m)); seen=$((seen + 1))
+    done
+    if [ "$seen" -gt 0 ] && [ "$cur" -gt 0 ] && [ "$top" -gt 0 ]; then
+        emit "$cur $top __FREQ_END__"
+    fi
+}
+# 一段 CPU 样本：各进程的 stat、设备开机时间、各核频率快照
+sample_cpu() {
+    for pid in $pids; do
+        if IFS= read -r stat <"/proc/$pid/stat" 2>/dev/null; then emit "$stat __STAT_END__"; fi
+    done
+    IFS= read -r up </proc/uptime
+    emit "$up __CPU_END__"
+    emit_freq
+}
+pids=
+first=1
+while true; do
+    # 第一帧立即采样；此后在两帧之间切片读取 CPU 与频率，直到到达本帧的截止时间
+    if [ "$first" = 1 ]; then first=0
+    else
+        read_clock; end=$((clock + total))
+        while read_clock && [ $((end - clock)) -gt 0 ]; do
+            left=$((end - clock))
+            [ "$left" -gt "$step" ] && left=$step
+            whole=$((left / 100)); frac=$((left % 100))
+            [ "$frac" -lt 10 ] && frac="0$frac"
+            sleep "$whole.$frac"
+            sample_cpu
+        done
+    fi
+    dumpsys meminfo "$pkg"
+    echo __DUMP_END__
+    pids=$(match_pids)
+    sample_cpu
     dumpsys battery 2>/dev/null | grep -E 'temperature|level' | tr '\n' ' '
     echo __BAT_END__; echo __FRAME_END__
-    sleep "$interval"
 done'''
         self._proc = subprocess.Popen(
             self._adb_cmd("shell", script),
@@ -268,8 +335,9 @@ done'''
         stdout = proc.stdout
 
         mem_lines = []
-        stat_lines = []
-        uptime_line = ""
+        # 一帧内的各段 CPU 样本，按时间先后：(stat 行, uptime 行, 频率快照行)
+        stat_lines: list[str] = []
+        segments: list[tuple[list[str], str, str]] = []
         bat_line = ""
 
         while True:
@@ -281,7 +349,12 @@ done'''
             if stripped.endswith("__STAT_END__"):
                 stat_lines.append(stripped[: -len("__STAT_END__")])
             elif stripped.endswith("__CPU_END__"):
-                uptime_line = stripped[: -len("__CPU_END__")]
+                segments.append((stat_lines, stripped[: -len("__CPU_END__")], ""))
+                stat_lines = []
+            elif stripped.endswith("__FREQ_END__"):
+                # 频率快照紧跟所属样本的 __CPU_END__ 行
+                if segments:
+                    segments[-1] = (*segments[-1][:2], stripped[: -len("__FREQ_END__")])
             elif stripped.endswith("__BAT_END__"):
                 bat_line = stripped[: -len("__BAT_END__")]
             elif stripped == "__DUMP_END__":
@@ -300,7 +373,7 @@ done'''
                 raise AppNotRunningError(f"目标应用未运行：{self.package}")
             raise RuntimeError(f"未获取到有效内存数据（dumpsys meminfo）：{self.package}")
 
-        data.update(self._parse_cpu(stat_lines, uptime_line))
+        data.update(self._parse_cpu_segments(segments))
         data.update(self._parse_bat(bat_line))
         return data
 
@@ -310,15 +383,68 @@ done'''
 
     _CLK_TCK = 100.0  # Android 内核时钟频率（HZ）
 
-    def _parse_cpu(self, stat_lines, uptime_line):
-        """只对连续两帧中身份相同（PID、starttime）的进程分别取增量，再求和。"""
+    def _parse_cpu_segments(self, segments):
+        """逐段推进基线，返回整帧的 cpu_percent 与 cpu_norm。
+
+        segments 是本帧按时间先后排列的样本，每项为 (stat 行, uptime 行, 频率快照行)：
+        - cpu_percent：帧首基线（上一帧最后一段）到本帧最后一段有效样本之间的平均值，
+          与每帧只取一次样本时的口径一致；
+        - cpu_norm：各段的 CPU 时间分别乘以该段结束时各核「当前频率之和 / 最高频率之和」，
+          再按 CPU 时间加权；整帧没有 CPU 时间时取各段频率比的算术平均。
+        任一项没有可靠依据即为 NaN（未测得），不会补成 0。
+        """
+        percent = math.nan
+        weighted = weight = ratio_sum = 0.0
+        ratios = 0
+        base = last = None
+        opening = True  # 本帧首段样本自带的基线决定整帧 CPU% 的起点
+        for stat_lines, uptime_line, freq_line in segments:
+            sample = self._read_cpu_sample(stat_lines, uptime_line)
+            if sample is None:
+                base = last = None  # 基线已清除：本帧不再有完整的起点和终点
+                continue
+            previous, ticks, uptime = sample
+            used = None if previous is None else self._cpu_seconds(previous, ticks, uptime)
+            if used is not None:
+                ratio = self._freq_ratio(freq_line)
+                if ratio is not None:
+                    weighted += used * ratio
+                    weight += used
+                    ratio_sum += ratio
+                    ratios += 1
+                if opening:
+                    base = previous
+                last = (ticks, uptime)
+            opening = False
+        norm = math.nan
+        if base is not None and last is not None:
+            seconds = self._cpu_seconds(base, *last)
+            elapsed = last[1] - base[1]
+            if seconds is not None and elapsed > 0:
+                percent = seconds / elapsed * 100.0
+                if weight > 0.0:
+                    norm = percent * weighted / weight
+                elif ratios:
+                    norm = percent * ratio_sum / ratios
+        return {"cpu_percent": round(percent, 1), "cpu_norm": round(norm, 1)}
+
+    def _parse_cpu(self, stat_lines, uptime_line, freq_line=""):
+        """单段样本：以上一段为基线，返回该段窗口内的 CPU% 与规范化 CPU%。"""
+        return self._parse_cpu_segments([(stat_lines, uptime_line, freq_line)])
+
+    def _read_cpu_sample(self, stat_lines, uptime_line):
+        """解析一段样本并把它设为新的段间基线。
+
+        返回 (上一段样本或 None, ticks, uptime)；时间或进程数据无效时
+        清除全部基线并返回 None。
+        """
         try:
             uptime = float(uptime_line.split()[0])
         except (ValueError, IndexError):
             uptime = -1.0
         if not math.isfinite(uptime) or uptime < 0:
             self.reset_deltas()
-            return {"cpu_percent": math.nan}
+            return None
 
         ticks = {}
         for line in stat_lines:
@@ -337,20 +463,35 @@ done'''
                 ticks[(pid, starttime)] = utime + stime
         if not ticks:
             self.reset_deltas()
-            return {"cpu_percent": math.nan}
+            return None
+        previous, self._last_cpu = self._last_cpu, (ticks, uptime)
+        return previous, ticks, uptime
 
-        percent = math.nan
-        if self._last_cpu is not None:
-            previous, last_uptime = self._last_cpu
-            elapsed = uptime - last_uptime
-            if elapsed > 0:
-                # 新增、重用或计数回退的进程没有可比较的增量；零增量本身有效。
-                deltas = [value - previous[key] for key, value in ticks.items()
-                          if key in previous and value >= previous[key]]
-                if deltas:
-                    percent = (sum(deltas) / self._CLK_TCK) / elapsed * 100.0
-        self._last_cpu = (ticks, uptime)
-        return {"cpu_percent": round(percent, 1)}
+    def _cpu_seconds(self, previous, ticks, uptime):
+        """两次样本之间可比较进程的 CPU 时间增量（秒）。
+
+        新增、重用或计数回退的进程没有可比较的增量，不计入；零增量本身有效。
+        时间没有前进或没有任何可比较进程时返回 None。
+        """
+        elapsed = uptime - previous[1]
+        if elapsed <= 0:
+            return None
+        # 新增、重用或计数回退的进程没有可比较的增量；零增量本身有效。
+        deltas = [value - previous[0][key] for key, value in ticks.items()
+                  if key in previous[0] and value >= previous[0][key]]
+        return sum(deltas) / self._CLK_TCK if deltas else None
+
+    @staticmethod
+    def _freq_ratio(freq_line):
+        """频率快照行「当前频率之和 最高频率之和」-> 比值，上限为 1；无法识别时返回 None。"""
+        fields = freq_line.split()
+        try:
+            current, maximum = int(fields[0]), int(fields[1])
+        except (ValueError, IndexError):
+            return None
+        if maximum <= 0 or current <= 0:  # 当前频率为 0 表示内核没有上报有效值
+            return None
+        return min(current / maximum, 1.0)
 
     def _parse_bat(self, payload):
         """解析电池温度与电量（字段缺失时沿用上次值）。"""

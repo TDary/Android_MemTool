@@ -11,7 +11,8 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 from events_watcher import EventWatcher
 from exporters import LABELS, UNITS
-from mem_monitor import ALL_KEYS, MEM_KEYS, AppNotRunningError, MemMonitor, validate_package
+from mem_monitor import (ALL_KEYS, CPU_KEYS, MEM_KEYS, AppNotRunningError, MemMonitor,
+                         validate_package)
 from plot_panel import ALERT_COLOR, PlotPanel
 from session_health import SessionHealth
 from session_store import SessionStore
@@ -28,11 +29,28 @@ LEFT_METRICS = [
     ("stack", "Stack", "#d4b298"),
 ]
 
-# 右轴指标使用白色与蓝灰色，与内存曲线区分。
+# 右轴指标：CPU% 用白色，规范化 CPU 用金色虚线，温度用蓝灰色，与内存曲线区分。
 RIGHT_METRICS = [
     ("cpu_percent", "CPU%", "#ffffff"),
+    ("cpu_norm", "CPU 规范化", "#ffd35c"),
     ("battery_temp", "电池温度", "#607d8b"),
 ]
+
+# 以虚线绘制的指标：同一张图里并列显示两种 CPU 口径时一眼可分
+DASHED_METRICS = frozenset({"cpu_norm"})
+
+CPU_TOOLTIPS = {
+    "cpu_percent": "未规范化 CPU 利用率：进程（含同名子进程和全部线程）的 CPU 时间增量 ÷ 采样间隔，"
+                   "单核 = 100%，多线程可超过 100%。\n与 top、dumpsys cpuinfo、Android Studio 的口径一致。",
+    "cpu_norm": "规范化 CPU 利用率：CPU% ×（各核当前频率之和 ÷ 各核最高频率之和），"
+                "每个采样间隔内多次读取频率并按 CPU 时间加权。\n"
+                "与 PerfDog 的 CPU Usage (Normalized) 同口径，用来衡量降频时的性能消耗；"
+                "设备不开放频率节点时显示「—」。",
+}
+
+# 设备指标表格的固定指标列，依次排在「设备」列之后；其后是「采样」列和用户添加的指标列
+TABLE_METRICS = ("total_pss", "cpu_percent", "cpu_norm", "battery_temp", "battery_level")
+TABLE_FIXED_COLUMNS = 2 + len(TABLE_METRICS)
 
 METRICS = LEFT_METRICS + RIGHT_METRICS  # 曲线显隐复选框（指标级）
 
@@ -41,7 +59,7 @@ DEVICE_COLORS = [color for _, _, color in LEFT_METRICS]
 
 HISTORY_LEN = 3600  # 缓存的历史数据点数（1s 间隔约 1 小时）
 
-APP_VERSION = "2.8.1"
+APP_VERSION = "2.9.0"
 
 # 卡片边框以内的水平留白；折叠卡片的外层布局占用其中 2px。
 CARD_GUTTER = 14
@@ -159,7 +177,7 @@ class SessionReadouts(QtWidgets.QWidget):
     """单设备显示最新值，多设备显示各台最近一次采样的范围。"""
 
     FIELDS = (("total_pss", "Total PSS", "MB"), ("cpu_percent", "CPU 占用", "%"),
-              ("battery_temp", "电池温度", "℃"))
+              ("cpu_norm", "CPU 规范化", "%"), ("battery_temp", "电池温度", "℃"))
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -171,6 +189,7 @@ class SessionReadouts(QtWidgets.QWidget):
         for key, label, unit in self.FIELDS:
             card = QtWidgets.QFrame()
             card.setObjectName("metricCard")
+            card.setToolTip(CPU_TOOLTIPS.get(key, ""))
             layout = QtWidgets.QVBoxLayout(card)
             layout.setContentsMargins(14, 7, 14, 8)
             layout.setSpacing(0)
@@ -434,6 +453,7 @@ class MainWindow(QtWidgets.QMainWindow):
             for col, (key, name, _) in enumerate(metrics, 1):
                 check = QtWidgets.QCheckBox(name)
                 check.setChecked(key != "battery_temp")
+                check.setToolTip(CPU_TOOLTIPS.get(key, ""))
                 check.toggled.connect(
                     lambda checked, k=key: self.plot_panel.set_metric_visible(k, checked))
                 self.curve_checks[key] = check
@@ -448,7 +468,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.follow_check.toggled.connect(
             lambda checked: self.plot_panel.set_follow(checked))
         self.plot_panel.follow_changed.connect(self._on_follow_changed)
-        curves.addWidget(self.follow_check, 1, 3)
+        curves.addWidget(self.follow_check, 1, len(RIGHT_METRICS) + 1)
 
         # 阈值告警
         alert_row = QtWidgets.QHBoxLayout()
@@ -526,9 +546,13 @@ class MainWindow(QtWidgets.QMainWindow):
         metric_bar.addStretch(1)
         stat_layout.addLayout(metric_bar)
 
-        self.stat_table = QtWidgets.QTableWidget(0, 6)
+        self.stat_table = QtWidgets.QTableWidget(0, TABLE_FIXED_COLUMNS)
         self.stat_table.setHorizontalHeaderLabels(
-            ["设备", "Total PSS(MB)", "CPU%", "温度(℃)", "电量(%)", "采样"])
+            ["设备", "Total PSS(MB)", "CPU%", "CPU 规范化(%)", "温度(℃)", "电量(%)", "采样"])
+        for col, key in enumerate(TABLE_METRICS, 1):
+            item = self.stat_table.horizontalHeaderItem(col)
+            assert item is not None  # 固定指标列与上方表头一一对应
+            item.setToolTip(CPU_TOOLTIPS.get(key, ""))
         vertical_header = self.stat_table.verticalHeader()
         assert vertical_header is not None  # 表格自带行号表头
         vertical_header.setVisible(False)
@@ -566,9 +590,9 @@ class MainWindow(QtWidgets.QMainWindow):
         metric_bar.addWidget(export_btn)
         root.addWidget(self.stat_group)
 
-        # 恢复上次添加的指标列
+        # 恢复上次添加的指标列（固定列里的指标不能再作为动态列添加）
         for key in filter(None, self.settings.value("extra_metrics", "").split(",")):
-            if key in ALL_KEYS:
+            if key in ALL_KEYS and key not in TABLE_METRICS:
                 self._add_metric_column(key)
         self._sync_metric_ui()
         # 恢复上次会话的设备与最终指标（仅显示，便于对照）
@@ -822,7 +846,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._table_row[s] = i
             dev_item = QtWidgets.QTableWidgetItem(s)  # 完整序列号
             self.stat_table.setItem(i, 0, dev_item)
-            for col in range(1, 6):
+            for col in range(1, TABLE_FIXED_COLUMNS):
                 self.stat_table.setItem(i, col, QtWidgets.QTableWidgetItem("--"))
         self._fit_stat_table_height()
 
@@ -867,7 +891,7 @@ class MainWindow(QtWidgets.QMainWindow):
             for key, label, color in LEFT_METRICS:
                 defs.append(("%s:%s" % (s, key), label, color, False, False))
             for key, label, color in RIGHT_METRICS:
-                defs.append(("%s:%s" % (s, key), label, color, False, True))
+                defs.append(("%s:%s" % (s, key), label, color, key in DASHED_METRICS, True))
         else:
             for i, s in enumerate(serials):
                 color = DEVICE_COLORS[i % len(DEVICE_COLORS)]
@@ -975,20 +999,16 @@ class MainWindow(QtWidgets.QMainWindow):
         for i, (serial, entry) in enumerate(rows):
             self._table_row[serial] = i
             self.stat_table.setItem(i, 0, QtWidgets.QTableWidgetItem(str(serial)))
-            values = {key: math.nan if key == "cpu_percent" and entry.get(key) is None
+            values = {key: math.nan if key in CPU_KEYS and entry.get(key) is None
                       else _as_number(entry.get(key)) for key in ALL_KEYS}
-            cells = {
-                1: self._fmt_final("total_pss", values["total_pss"]),
-                2: self._fmt_final("cpu_percent", values["cpu_percent"]),
-                3: self._fmt_final("battery_temp", values["battery_temp"]),
-                4: self._fmt_final("battery_level", values["battery_level"]),
-                5: str(int(_as_number(entry.get("_samples")))),
-            }
+            cells = {col: self._fmt_final(key, values[key])
+                     for col, key in enumerate(TABLE_METRICS, 1)}
+            cells[TABLE_FIXED_COLUMNS - 1] = str(int(_as_number(entry.get("_samples"))))
             for col, text in cells.items():
                 self.stat_table.setItem(i, col, QtWidgets.QTableWidgetItem(text))
             for j, key in enumerate(self._extra_metrics):
                 self.stat_table.setItem(
-                    i, 6 + j,
+                    i, TABLE_FIXED_COLUMNS + j,
                     QtWidgets.QTableWidgetItem(self._fmt_final(key, values[key])))
         self._fit_stat_table_height()
         return len(rows)
@@ -1067,7 +1087,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._set_collector_status(serial, "running")
         t = data["time"] - self.start_time
         values = {key: data.get(key, 0) / 1024.0 if key in MEM_KEYS else
-                  data.get(key, math.nan if key == "cpu_percent" else 0) for key in ALL_KEYS}
+                  data.get(key, math.nan if key in CPU_KEYS else 0) for key in ALL_KEYS}
         try:
             self._archive.append(serial, t, values)
         except OSError as exc:
@@ -1121,15 +1141,15 @@ class MainWindow(QtWidgets.QMainWindow):
         row = self._table_row.get(serial)
         if row is None:
             return
-        fixed = ("total_pss", "cpu_percent", "battery_temp", "battery_level")
-        cells = [self._fmt_raw(key, data.get(key, math.nan if key == "cpu_percent" else 0)) for key in fixed]
+        cells = [self._fmt_raw(key, data.get(key, math.nan if key in CPU_KEYS else 0))
+                 for key in TABLE_METRICS]
         cells.append(str(self.session_data.get(serial, {}).get("samples", 0)))
         for col, text in enumerate(cells, start=1):
             self.stat_table.setItem(row, col, QtWidgets.QTableWidgetItem(text))
         # 动态指标列
         for i, key in enumerate(self._extra_metrics):
             self.stat_table.setItem(
-                row, 6 + i,
+                row, TABLE_FIXED_COLUMNS + i,
                 QtWidgets.QTableWidgetItem(self._fmt_raw(key, data.get(key, 0))))
 
     # ---------------- 指标列增删 ----------------
@@ -1159,7 +1179,6 @@ class MainWindow(QtWidgets.QMainWindow):
     def _show_metric_menu(self, anchor):
         if anchor is None:  # 非信号触发且未指定锚点时无从定位菜单
             return
-        fixed = {"total_pss", "cpu_percent", "battery_temp", "battery_level"}
         menu = QtWidgets.QMenu(self)
         if self._extra_metrics:
             _menu_action(menu, "已添加（点击移除）", enabled=False)
@@ -1168,7 +1187,7 @@ class MainWindow(QtWidgets.QMainWindow):
             menu.addSeparator()
         _menu_action(menu, "添加指标", enabled=False)
         addable = [k for k in ALL_KEYS
-                   if k not in fixed and k not in self._extra_metrics]
+                   if k not in TABLE_METRICS and k not in self._extra_metrics]
         if addable:
             for key in addable:
                 _menu_action(menu, "＋  %s(%s)" % (LABELS.get(key, key), UNITS.get(key, "")),
@@ -1189,8 +1208,8 @@ class MainWindow(QtWidgets.QMainWindow):
         """移除一个动态指标列（表格列 + 配置 + 界面同步）。"""
         if key not in self._extra_metrics:
             return
-        idx = 6 + self._extra_metrics.index(key)
-        self._extra_metrics.pop(idx - 6)
+        idx = TABLE_FIXED_COLUMNS + self._extra_metrics.index(key)
+        self._extra_metrics.pop(idx - TABLE_FIXED_COLUMNS)
         self.stat_table.removeColumn(idx)
         self.settings.setValue("extra_metrics", ",".join(self._extra_metrics))
         self._sync_metric_ui()
@@ -1215,9 +1234,9 @@ class MainWindow(QtWidgets.QMainWindow):
         header = self.stat_table.horizontalHeader()
         assert header is not None
         col = header.logicalIndexAt(pos)
-        if col < 6 or col - 6 >= len(self._extra_metrics):
+        if col < TABLE_FIXED_COLUMNS or col - TABLE_FIXED_COLUMNS >= len(self._extra_metrics):
             return
-        key = self._extra_metrics[col - 6]
+        key = self._extra_metrics[col - TABLE_FIXED_COLUMNS]
         menu = QtWidgets.QMenu(self)
         act = _menu_action(menu, "移除「%s」列" % LABELS.get(key, key))
         if menu.exec(header.mapToGlobal(pos)) is act:

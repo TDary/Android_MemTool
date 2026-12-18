@@ -153,8 +153,10 @@ def test_decimation_is_bounded_preserves_extrema_and_never_bridges_missing_cpu()
     result = history._summarize(rows, 0, count, Event())
     assert result is not None
     _, _, n, series, peaks = result
-    (px, py), (cx, cy) = series
-    assert n == count and peaks == [(1701, 5000), (1501, 99)]
+    (px, py), (cx, cy), normalized = series
+    assert n == count and peaks[:2] == [(1701, 5000), (1501, 99)]
+    # 这批数据没有规范化 CPU：不能把它画成 0，也不提供峰值定位
+    assert peaks[2] is None and all(math.isnan(y) for y in normalized[1])
     assert (px[0], px[-1]) == (0, count-1)
     assert (1701, 5000) in zip(px, py) and (1501, 99) in zip(cx, cy)
     assert max(len(px), len(cx)) <= history._BINS * 8
@@ -208,7 +210,10 @@ def test_real_archive_reopens_in_history_without_changing_it(qapp, tmp_path):
         assert dialog.devices.currentText() == 'emulator-5554'
         assert list(dialog.panel.curves[history._PSS].yData) == list(range(6))
         assert dialog.end_box.value() == pytest.approx(1.8)
-        assert dialog.jumps.count() == 5
+        # 占位项 + PSS / CPU / 规范化 CPU 三个峰值 + 场景 + 崩溃事件
+        assert dialog.jumps.count() == 6
+        assert any("规范化 CPU 峰值" in dialog.jumps.itemText(i) for i in range(dialog.jumps.count()))
+        assert list(dialog.panel.curves[history._NORM].yData) == [0.0] * 6
     finally:
         dialog.close()
     assert SessionStore.list_sessions(tmp_path) == before

@@ -5,6 +5,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from threading import Event
+from typing import NamedTuple
 
 import pyqtgraph as pg
 from PyQt5 import QtCore, QtWidgets
@@ -14,9 +15,23 @@ from plot_panel import PlotPanel
 from session_store import SessionStore
 
 
-_PSS, _CPU = "total_pss", "cpu_percent"
-_METRICS = (_PSS, _CPU)
-_COLORS = (theme.ACCENT, "#ffbd77")
+class _Curve(NamedTuple):
+    key: str
+    label: str    # 图例名称
+    short: str    # 峰值定位与状态提示里使用的简称
+    unit: str
+    color: str
+    dashed: bool
+
+
+_PSS, _CPU, _NORM = "total_pss", "cpu_percent", "cpu_norm"
+# 依次绘制：左轴 PSS，右轴两种口径的 CPU
+_SERIES = (
+    _Curve(_PSS, "Total PSS · MB", "PSS", "MB", theme.ACCENT, False),
+    _Curve(_CPU, "CPU · %", "CPU", "%", "#ffbd77", True),
+    _Curve(_NORM, "规范化 CPU · %", "规范化 CPU", "%", "#ffd35c", True),
+)
+_METRICS = tuple(curve.key for curve in _SERIES)
 _BINS = 400
 _EXACT = 1600
 
@@ -62,7 +77,7 @@ class _Envelope:
 
 def _summarize(rows, start, end, cancel):
     """单遍统计原始峰值；即使有数百万点，内存和每次交给图表的数据量仍有上限。"""
-    summaries = [_Envelope(), _Envelope()]
+    summaries = [_Envelope() for _ in _SERIES]
     raw = []
     count = 0
     scale = _BINS / (end - start) if end > start else 0
@@ -72,7 +87,7 @@ def _summarize(rows, start, end, cancel):
         bucket = min(_BINS - 1, max(0, int((t - start) * scale)))
         pair = []
         for key, summary in zip(_METRICS, summaries):
-            v = values[key]
+            v = values.get(key)
             v = v if v is not None and math.isfinite(v) else math.nan
             pair.append(v)
             summary.add(bucket, count, t, v)
@@ -83,7 +98,7 @@ def _summarize(rows, start, end, cancel):
             raw.clear()
     if count <= _EXACT:
         xs = [p[0] for p in raw]
-        series = [(xs, [p[i] for p in raw]) for i in (1, 2)]
+        series = [(xs, [p[i + 1] for p in raw]) for i in range(len(_SERIES))]
     else:
         series = [summary.series() for summary in summaries]
     return start, end, count, series, [s.peak for s in summaries]
@@ -215,8 +230,8 @@ class HistoryDialog(QtWidgets.QDialog):
         self.empty.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.stack.addWidget(self.empty)
         self.panel = PlotPanel()
-        self.panel.configure([(_PSS, "Total PSS · MB", _COLORS[0], False, False),
-                              (_CPU, "CPU · %", _COLORS[1], True, True)])
+        self.panel.configure([(curve.key, curve.label, curve.color, curve.dashed, curve.key != _PSS)
+                              for curve in _SERIES])
         self.panel.set_follow(False)
         assert self.panel.plot is not None
         chart = self.panel.plot.getPlotItem()
@@ -357,10 +372,10 @@ class HistoryDialog(QtWidgets.QDialog):
                 box.setRange(start, end)
             self.jumps.clear()
             self.jumps.addItem("定位峰值 / 场景 / 事件")
-            for name, unit, peak in zip(("PSS", "CPU"), ("MB", "%"), peaks):
+            for curve, peak in zip(_SERIES, peaks):
                 if peak is not None:
                     t, value = peak
-                    self.jumps.addItem("%s 峰值 · %.2f %s @ %.3f s" % (name, value, unit, t), t)
+                    self.jumps.addItem("%s 峰值 · %.2f %s @ %.3f s" % (curve.short, value, curve.unit, t), t)
             for t, text in self._landmarks:
                 self.jumps.addItem("%.3f s · %s" % (t, text.replace('\n', ' ')[:90]), t)
                 self.jumps.setItemData(self.jumps.count()-1, text, QtCore.Qt.ItemDataRole.ToolTipRole)
@@ -373,12 +388,12 @@ class HistoryDialog(QtWidgets.QDialog):
             self._notice("所选设备在此区间没有采样点。")
             return
         self.stack.setCurrentWidget(self.panel)
-        for key, color, (xs, ys), peak in zip(_METRICS, _COLORS, series, peaks):
+        for curve, (xs, ys), peak in zip(_SERIES, series, peaks):
             if peak is None:
-                self.panel.curves[key].setData([], [])  # 全缺失没有任何可画的点
+                self.panel.curves[curve.key].setData([], [])  # 全缺失没有任何可画的点
             else:
-                self.panel.curves[key].setData(xs, ys, connect="finite", symbol="o", symbolSize=3,
-                                               symbolPen=None, symbolBrush=color)
+                self.panel.curves[curve.key].setData(xs, ys, connect="finite", symbol="o", symbolSize=3,
+                                                     symbolPen=None, symbolBrush=curve.color)
         self._viewbox.setXRange(start, end if end > start else end + 0.1, padding=0)
         self._viewbox.enableAutoRange('y', True)
         if self.panel.right_vb is not None:
@@ -386,7 +401,8 @@ class HistoryDialog(QtWidgets.QDialog):
         self.focus_line.setVisible(self._cursor_t is not None)
         if self._cursor_t is not None:
             self.focus_line.setValue(self._cursor_t)
-        extra = " · CPU 无有效值" if peaks[1] is None else ""
+        extra = "".join(" · %s 无有效值" % curve.short
+                        for curve, peak in zip(_SERIES, peaks) if peak is None)
         self.status.setText("%s · %.3f–%.3f s · %d 个原始点%s%s" % (
             self.devices.currentText(), start, end, count,
             " · 曲线已抽稀，缩小区间可看细节" if count > _EXACT else "", extra))

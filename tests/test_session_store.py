@@ -1,5 +1,6 @@
 """临时存储、持久快照、跨进程恢复与区间检索（全部离线）。"""
 
+import json
 import math
 from pathlib import Path
 import sqlite3
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import closing
+from struct import Struct
 
 import pytest
 
@@ -230,6 +232,34 @@ def test_failures_do_not_create_or_remove_other_files(tmp_path):
     with pytest.raises(OSError):
         SessionStore.open(writer.path)
     assert SessionStore.list_sessions(tmp_path) == [] and Path(writer.path).exists()
+
+
+def test_archive_without_newer_metric_reads_it_as_unmeasured(tmp_path):
+    """旧版本保存的档案没有后加的指标：仍可打开，缺少的指标按未测得（NaN）补齐。"""
+    with closing(SessionStore.create(tmp_path, "pkg", ["A"])) as writer:
+        writer.append("A", 1, values(1))
+        writer.finish()
+        path = writer.path
+    assert path is not None
+    older = [key for key in ALL_KEYS if key != "cpu_norm"]
+    full, old = Struct(f"<{len(ALL_KEYS)}d"), Struct(f"<{len(older)}d")
+    skip = ALL_KEYS.index("cpu_norm")
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE info SET keys=?", (json.dumps(older),))
+        for ident, metrics in db.execute("SELECT id, metrics FROM samples").fetchall():
+            kept = [v for i, v in enumerate(full.unpack(metrics)) if i != skip]
+            db.execute("UPDATE samples SET metrics=? WHERE id=?", (old.pack(*kept), ident))
+    with closing(SessionStore.open(path)) as reader:
+        [(_, restored)] = reader.iter_rows("A")
+    assert math.isnan(restored.pop("cpu_norm"))
+    assert restored == {k: v for k, v in values(1).items() if k != "cpu_norm"}
+    assert len(SessionStore.list_sessions(tmp_path)) == 1
+    # 指标名无法识别的档案仍然拒绝打开，但不能影响其他档案
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE info SET keys=?", (json.dumps(["not_a_metric"]),))
+    with pytest.raises(OSError):
+        SessionStore.open(path)
+    assert SessionStore.list_sessions(tmp_path) == []
 
 
 def test_disk_full_leaves_previous_commit_readable(tmp_path):

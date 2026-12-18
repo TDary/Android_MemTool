@@ -97,7 +97,9 @@ def multi_device_data():
             "times": array("d", [1, 2, 3, 4]),
             "data": {"total_pss": array("d", [1024 + i] * 4),
                      "cpu_percent": array("d", [math.nan, 0, 8, math.inf] if i == 0
-                                          else [math.nan] * 4)},
+                                          else [math.nan] * 4),
+                     "cpu_norm": array("d", [math.nan, 0, 4, math.inf] if i == 0
+                                       else [math.nan] * 4)},
         }
     return sessions
 
@@ -115,6 +117,8 @@ def test_xlsx_device_mapping_is_stable_and_missing_cells_are_blank(tmp_path):
             zip(wb.sheetnames[1:], sorted(sessions)))
         assert [r[2:8] for r in summary if r[0] == "CPU"] == [
             (4, 8, 0, 8, 0, 8), (None,) * 6, (None,) * 6, (None,) * 6]
+        assert [r[2:8] for r in summary if r[0] == "CPU 规范化"] == [
+            (2, 4, 0, 4, 0, 4), (None,) * 6, (None,) * 6, (None,) * 6]
         for name, serial in zip(wb.sheetnames[1:4], SERIALS):
             header, *raw = list(wb[name].values)
             assert header[:2] == ("time_s", "场景") and header[-1] == "设备"
@@ -122,6 +126,8 @@ def test_xlsx_device_mapping_is_stable_and_missing_cells_are_blank(tmp_path):
             assert [r[-1] for r in raw] == [serial] * 4
             assert [r[header.index("CPU(%)")] for r in raw] == (
                 [None, 0, 8, None] if name == "设备01" else [None] * 4)
+            assert [r[header.index("CPU 规范化(%)")] for r in raw] == (
+                [None, 0, 4, None] if name == "设备01" else [None] * 4)
             assert wb[name]["B3"].data_type == "s" and wb[name]["B3"].value == "=2+2"
         only_header, = wb["设备04"].values
         assert "lab-adb._adb-tls-connect._tcp" in only_header
@@ -138,6 +144,7 @@ def test_html_preserves_complete_event_devices_and_omits_unknown_stats(tmp_path)
     assert f"<td>{SERIALS[1]}</td><td>崩溃</td>" in doc
     assert "<td>CPU</td><td>%</td>" + "<td></td>" * 6 in doc
     assert "<td>CPU</td><td>%</td><td>4.0</td><td>8.0</td><td>0.0</td>" in doc
+    assert "<td>CPU 规范化</td><td>%</td><td>2.0</td><td>4.0</td><td>0.0</td>" in doc
     assert "nan" not in doc.lower() and "inf" not in doc.lower()
 
 

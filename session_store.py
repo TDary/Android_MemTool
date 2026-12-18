@@ -66,6 +66,8 @@ class SessionStore:
         self._db: sqlite3.Connection | None = None
         self._marker_id = self._event_id = 0
         self._readonly = self._closed = False
+        self._keys = _KEYS      # 档案实际保存的指标：旧档案可能少于当前指标
+        self._metrics = _METRICS
 
     @classmethod
     def create(cls, directory: str | Path, package: str, serials: Iterable[str]) -> SessionStore:
@@ -112,9 +114,14 @@ class SessionStore:
                     or row[5] not in ("active", "finished")):
                 raise OSError("无法识别会话版本或元数据")
             serials = json.loads(row[3])
+            keys = json.loads(row[4])
+            # 指标只增不减：旧档案的指标必须是当前指标的子集，读取时把缺少的指标补为「未测得」。
             if (not isinstance(serials, list) or not all(isinstance(s, str) for s in serials)
-                    or json.loads(row[4]) != list(_KEYS)):
+                    or not isinstance(keys, list) or not keys
+                    or not all(isinstance(k, str) and k in _KEYS for k in keys)
+                    or len(set(keys)) != len(keys)):
                 raise OSError("不兼容的会话设备或指标定义")
+            store._keys, store._metrics = tuple(keys), Struct(f"<{len(keys)}d")
             store.package, store.started, store.serials, store.state = row[1], row[2], serials, row[5]
             store.samples, store._marker_id, store._event_id = row[6:]
             return store
@@ -202,9 +209,11 @@ class SessionStore:
         self._check_open()
         with _db_errors():
             for elapsed, metrics in db.execute(sql, args):
-                if len(metrics) != _METRICS.size:
+                if len(metrics) != self._metrics.size:
                     raise OSError("会话指标记录长度无效")
-                yield elapsed, dict(zip(_KEYS, _METRICS.unpack(metrics)))
+                values = dict(zip(self._keys, self._metrics.unpack(metrics)))
+                values.update((key, math.nan) for key in _KEYS if key not in values)
+                yield elapsed, values
                 self._check_open()
 
     def _read_rows(self, file: BinaryIO, count: int) -> Iterator[tuple[float, dict[str, float]]]:

@@ -70,25 +70,45 @@ class _WaitingPage(QtWidgets.QWidget):
         layout.addStretch()
 
 
+class _ElidedLabel(QtWidgets.QLabel):
+    """放不下时以省略号收尾的文字标签：宽度可以压缩，不会把窗口撑宽。"""
+
+    def minimumSizeHint(self):
+        # 横向最小宽度为 0：空间不足时由布局压缩，paintEvent 负责截断
+        return QtCore.QSize(0, super().minimumSizeHint().height())
+
+    def paintEvent(self, event):
+        style = self.style()
+        if style is None:
+            super().paintEvent(event)
+            return
+        painter = QtGui.QPainter(self)
+        metrics = self.fontMetrics()
+        text = metrics.elidedText(self.text(), QtCore.Qt.TextElideMode.ElideRight, self.width())
+        style.drawItemText(painter, self.rect(), self.alignment(), self.palette(), True,
+                           text, self.foregroundRole())
+
+
 class LegendEntry(QtWidgets.QWidget):
     """图例条目：一小段与曲线同色、同线型的线段，加上曲线名称。"""
+
+    # 单设备模式有 10 条曲线；停止监控后图例与设备列表同行，总宽度必须放得进默认窗口
+    SWATCH_WIDTH = 16
+    ENTRY_SPACING = 16
 
     def __init__(self, color, dashed, text, parent=None):
         super().__init__(parent)
         self.setObjectName("legendEntry")
         row = QtWidgets.QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(6)
+        row.setSpacing(5)
         self._line_style = "background: transparent; border-top: %dpx %s %s;" % (
             2 if dashed else 3, "dashed" if dashed else "solid", color)
 
         self.swatch = QtWidgets.QLabel()
-        self.swatch.setFixedSize(18, 3)
-        self.caption = QtWidgets.QLabel(text)
-        # 空间充足时按内容宽度显示，窗口较窄时才允许压缩，
-        # 避免图例把窗口撑宽（完整名称见工具提示）
-        self.caption.setSizePolicy(QtWidgets.QSizePolicy.Maximum,
-                                   QtWidgets.QSizePolicy.Preferred)
+        self.swatch.setFixedSize(self.SWATCH_WIDTH, 3)
+        # 空间充足时按内容宽度显示；窗口较窄时以省略号截断，避免图例把窗口撑宽
+        self.caption = _ElidedLabel(text)
         self.setToolTip(text)
         row.addWidget(self.swatch)
         row.addWidget(self.caption)
@@ -154,7 +174,7 @@ class PlotPanel(QtWidgets.QWidget):
         self.legend_bar.setObjectName("legendBar")
         self.legend_layout = QtWidgets.QHBoxLayout(self.legend_bar)
         self.legend_layout.setContentsMargins(8, 0, 8, 0)
-        self.legend_layout.setSpacing(20)
+        self.legend_layout.setSpacing(LegendEntry.ENTRY_SPACING)
         self.legend_entries = {}  # 曲线键 -> 图例条目
         layout.addWidget(self.legend_bar)
         self.configure([])

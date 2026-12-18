@@ -139,6 +139,145 @@ class TestParseCpu:
         assert math.isnan(m._parse_cpu([stat], uptime)["cpu_percent"])
         assert m._parse_cpu([stat], "102 5")["cpu_percent"] == 0.0
 
+    def test_normalized_cpu_multiplies_by_frequency_ratio(self):
+        """PerfDog 规范化口径：CPU% ×（各核当前频率之和 / 最高频率之和）。"""
+        m = MemMonitor("com.test")
+        m._parse_cpu([make_stat(utime=500)], "100.0 5", "30000000 30000000")
+        r = m._parse_cpu([make_stat(utime=1000)], "110.0 5", "15000000 30000000")
+        assert r == {"cpu_percent": 50.0, "cpu_norm": 25.0}
+
+    @pytest.mark.parametrize("freq", ["30000000 30000000", "45000000 30000000"])
+    def test_frequency_ratio_never_exceeds_one(self, freq):
+        m = MemMonitor("com.test")
+        m._parse_cpu([make_stat(utime=500)], "100 5")
+        r = m._parse_cpu([make_stat(utime=1000)], "110 5", freq)
+        assert r["cpu_norm"] == 50.0
+
+    @pytest.mark.parametrize("freq", ["", "abc 30000000", "15000000 0", "-5 30000000", "15000000",
+                                      "0 30000000"])
+    def test_unreadable_frequency_leaves_normalized_unmeasured(self, freq):
+        """读不到频率时规范化 CPU 是「未测得」，不能当成 0；CPU% 不受影响。"""
+        m = MemMonitor("com.test")
+        m._parse_cpu([make_stat(utime=500)], "100 5")
+        r = m._parse_cpu([make_stat(utime=1000)], "110 5", freq)
+        assert r["cpu_percent"] == 50.0 and math.isnan(r["cpu_norm"])
+
+    def test_no_baseline_means_both_unmeasured(self):
+        m = MemMonitor("com.test")
+        r = m._parse_cpu([make_stat()], "100.0 5", "15000000 30000000")
+        assert math.isnan(r["cpu_percent"]) and math.isnan(r["cpu_norm"])
+
+    def test_zero_cpu_is_zero_regardless_of_frequency(self):
+        m = MemMonitor("com.test")
+        m._parse_cpu([make_stat()], "100 5", "15000000 30000000")
+        assert m._parse_cpu([make_stat()], "102 5", "15000000 30000000")["cpu_norm"] == 0.0
+
+
+def segment(utime, uptime, freq=None, starttime=123):
+    """一段 CPU 样本：进程 stat、uptime、可选的各核频率快照。"""
+    text = f"{make_stat(utime=utime, starttime=starttime)} __STAT_END__\n{uptime} 50 __CPU_END__\n"
+    return text + (f"{freq} __FREQ_END__\n" if freq else "")
+
+
+def absent(uptime):
+    """目标进程不在时的一段样本：只有 uptime，没有 stat 行。"""
+    return f"{uptime} 50 __CPU_END__\n"
+
+
+def frame_with(slices, final, mem=SAMPLE_OUTPUT):
+    """与设备端顺序一致的一帧：间隔内的分片 -> dumpsys -> 帧末样本 -> 电池。"""
+    return ("".join(slices) + mem + "\n__DUMP_END__\n" + final
+            + "temperature: 280 level: 90 __BAT_END__\n__FRAME_END__\n").encode()
+
+
+def read_frames(m, *frames):
+    feed(m, b"".join(frames))
+    return [m.read_sample() for _ in frames]
+
+
+def test_frame_normalization_weights_each_slice_by_its_cpu_time():
+    """间隔内各分片分别乘以当时的频率比，再按 CPU 时间加权；CPU% 仍是整帧平均。"""
+    m = MemMonitor("com.test")
+    first, second = read_frames(
+        m,
+        frame_with([], segment(500, "100.00", "30000000 30000000")),
+        frame_with([segment(530, "100.25", "6000000 30000000"),      # +30 ticks @ 0.2
+                    segment(540, "100.50", "24000000 30000000")],    # +10 ticks @ 0.8
+                   segment(580, "101.00", "15000000 30000000")))     # +40 ticks @ 0.5
+    assert math.isnan(first["cpu_norm"])
+    # 整帧 +80 ticks / 100 Hz / 1 s = 80%；(30×0.2 + 10×0.8 + 40×0.5) / 80 = 0.425
+    assert second["cpu_percent"] == 80.0
+    assert second["cpu_norm"] == 34.0
+
+
+def test_slice_without_frequency_uses_the_remaining_slices():
+    m = MemMonitor("com.test")
+    read_frames(m, frame_with([], segment(500, "100.00")))
+    second = read_frames(
+        m, frame_with([segment(550, "100.50"), segment(550, "100.75", "30000000 30000000")],
+                      segment(550, "101.00", "30000000 30000000")))[0]
+    # 唯一有 CPU 时间的分片没有频率快照：退化为其余各段频率比的算术平均 1.0
+    assert second["cpu_percent"] == 50.0 and second["cpu_norm"] == 50.0
+
+
+def test_frame_starting_without_process_stays_unmeasured_until_next_frame():
+    """应用在帧中途才出现：整帧没有完整的起止点，不能拿半帧的增量冒充整帧。"""
+    m = MemMonitor("com.test")
+    rows = read_frames(
+        m,
+        frame_with([], absent("100.00")),
+        frame_with([absent("100.25"), segment(900, "100.50", "30000000 30000000")],
+                   segment(950, "101.00", "30000000 30000000")),
+        frame_with([], segment(1000, "102.00", "30000000 30000000")))
+    assert math.isnan(rows[1]["cpu_percent"]) and math.isnan(rows[1]["cpu_norm"])
+    assert rows[2]["cpu_percent"] == 50.0 and rows[2]["cpu_norm"] == 50.0
+
+
+def test_invalid_slice_breaks_the_whole_frame():
+    m = MemMonitor("com.test")
+    rows = read_frames(
+        m,
+        frame_with([], segment(500, "100.00", "30000000 30000000")),
+        frame_with([segment(800, "100.25", "30000000 30000000"),
+                    "100.50 50 __CPU_END__\n30000000 30000000 __FREQ_END__\n"],
+                   segment(900, "101.00", "30000000 30000000")))
+    assert math.isnan(rows[-1]["cpu_percent"]) and math.isnan(rows[-1]["cpu_norm"])
+    # 基线从坏样本之后重新建立，下一帧恢复正常
+    following = read_frames(m, frame_with([], segment(1000, "102.00", "30000000 30000000")))[0]
+    assert following["cpu_percent"] == 100.0 and following["cpu_norm"] == 100.0
+
+
+def test_process_restart_inside_frame_is_not_compared_across_processes():
+    m = MemMonitor("com.test")
+    rows = read_frames(
+        m,
+        frame_with([], segment(500, "100.00", "30000000 30000000")),
+        frame_with([segment(700, "100.25", "30000000 30000000", starttime=999)],
+                   segment(800, "101.00", "30000000 30000000", starttime=999)),
+        frame_with([], segment(850, "102.00", "30000000 30000000", starttime=999)))
+    assert math.isnan(rows[1]["cpu_percent"]) and math.isnan(rows[1]["cpu_norm"])
+    assert rows[2]["cpu_percent"] == 50.0 and rows[2]["cpu_norm"] == 50.0
+
+
+@pytest.mark.parametrize("interval, header", [
+    (1.0, 'pkg="com.test"; total=100; step=25;'), (0.5, 'pkg="com.test"; total=50; step=25;'),
+    (3.0, 'pkg="com.test"; total=300; step=25;'), (6.0, 'pkg="com.test"; total=600; step=50;'),
+    (0.01, 'pkg="com.test"; total=1; step=25;'),
+])
+def test_stream_script_slices_interval_and_reads_frequencies(monkeypatch, interval, header):
+    """间隔以整百分秒按截止时间切片；频率来自各核 cpufreq 节点，随每段样本输出。"""
+    popen = Mock(return_value=Mock(poll=lambda: None))
+    monkeypatch.setattr("mem_monitor.subprocess.Popen", popen)
+    m = MemMonitor("com.test")
+    m.interval = interval
+    m.start_stream()
+    script = popen.call_args.args[0][-1]
+    assert script.splitlines()[0] == header
+    for expected in ("__FREQ_END__", "scaling_cur_freq", "cpuinfo_max_freq",
+                     'print -r -- "$1"', 'sleep "$whole.$frac"'):
+        assert expected in script
+    assert "sleep \"$interval\"" not in script
+
 
 class TestParseBat:
     def test_parse_and_persist(self):
@@ -277,6 +416,7 @@ def test_cli_waits_for_target_and_writes_only_real_samples(monkeypatch, tmp_path
     assert len(rows) == 2
     assert rows[0]["total_pss_mb"] == "2.0"
     assert [row["cpu_percent"] for row in rows] == ["", "0.0"]
+    assert "cpu_norm" in rows[0] and [row["cpu_norm"] for row in rows] == ["", ""]
     assert rows[1]["total_pss_mb"] == ""
 
 

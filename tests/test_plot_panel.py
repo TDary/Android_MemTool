@@ -4,7 +4,7 @@ import pytest
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 import theme
-from plot_panel import ALERT_COLOR, _HIDDEN, PlotPanel
+from plot_panel import ALERT_COLOR, _HIDDEN, LegendEntry, PlotPanel
 
 WITH_RIGHT_AXIS = [
     ("D1:total_pss", "Total PSS", "#ff5252", False, False),
@@ -101,6 +101,24 @@ def test_legend_lists_each_curve_exactly_once(panel):
     assert len(panel.curves) == 2
     # 图例曾因图表库的自动图例与手动图例叠加而出现重复条目
     assert len(panel.legend_entries) == 2
+
+
+def test_legend_shrinks_captions_instead_of_widening_the_window(panel):
+    """图例条目再多，也只能压缩自己的文字，不能抬高窗口的最小宽度。"""
+    defs = [(f"D{i}:cpu_percent", "CPU 规范化曲线 %d" % i, "#ffffff", True, True) for i in range(12)]
+    panel.configure(defs)
+    panel.resize(600, 300)
+    panel.show()
+    QtWidgets.QApplication.processEvents()
+    entries = list(panel.legend_entries.values())
+    natural = sum(entry.sizeHint().width() for entry in entries) + LegendEntry.ENTRY_SPACING * 11
+    assert natural > panel.legend_bar.width() > 0  # 空间不足
+    assert panel.minimumSizeHint().width() < 600
+    assert all(entry.caption.minimumSizeHint().width() == 0 for entry in entries)
+    # 空间充足时按内容完整显示，不出现省略号
+    panel.resize(natural + 200, 300)
+    QtWidgets.QApplication.processEvents()
+    assert panel.legend_bar.width() >= natural
 
 
 def test_legend_bar_sits_below_the_plot_and_tracks_visibility(panel):

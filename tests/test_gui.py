@@ -3,6 +3,8 @@
 所有用例使用隔离配置与空转线程：不访问 adb，也不读写用户的真实设置。
 """
 
+import math
+
 import pytest
 from PyQt5 import QtCore, QtWidgets
 
@@ -74,7 +76,10 @@ def test_readouts_show_only_current_session_values(window):
     assert not w.readouts.isHidden()
     assert w.readouts.values["total_pss"].text() == "—"
     feed_sample(w, "SERIAL_A", 1, pss_kb=204800, cpu=132, temp=36.5)
-    assert [v.text() for v in w.readouts.values.values()] == ["200.0", "132.0", "36.5"]
+    # 没有带回规范化 CPU 的一帧不能显示成 0
+    assert [v.text() for v in w.readouts.values.values()] == ["200.0", "132.0", "—", "36.5"]
+    feed_sample(w, "SERIAL_A", 2, pss_kb=204800, cpu=132, cpu_norm=61.3, temp=36.5)
+    assert [v.text() for v in w.readouts.values.values()] == ["200.0", "132.0", "61.3", "36.5"]
     w.on_stop()
     assert w.readouts.isHidden()
     start_monitoring(w, devices, ("A", "B"))
@@ -85,6 +90,11 @@ def test_readouts_show_only_current_session_values(window):
     feed_sample(w, "A", 2, cpu=20)
     assert w.readouts.values["cpu_percent"].text() == "12.0 – 20.0"
     assert "2/2" in w.readouts.headings["cpu_percent"].text()
+    assert w.readouts.values["cpu_norm"].text() == "—"
+    feed_sample(w, "A", 3, cpu=20, cpu_norm=9.5)
+    feed_sample(w, "B", 2, cpu=12, cpu_norm=5.5)
+    assert w.readouts.values["cpu_norm"].text() == "5.5 – 9.5"
+    assert "2/2" in w.readouts.headings["cpu_norm"].text()
 
 
 def test_workspace_menus_route_actions(qapp, settings, no_adb, monkeypatch):
@@ -145,7 +155,7 @@ def test_start_is_rejected_without_selected_devices(window):
     assert not w.device_group.isHidden()
 
 
-@pytest.mark.parametrize("count,curves", [(1, 9), (3, 6)])
+@pytest.mark.parametrize("count,curves", [(1, 10), (3, 6)])
 def test_rebuilt_plot_has_one_legend_entry_per_curve(window, count, curves):
     w, _settings, devices = window
     start_monitoring(w, devices, tuple("SERIAL_%d" % i for i in range(count)))
@@ -166,25 +176,27 @@ def test_rebuilt_plot_restores_curve_visibility_from_checkboxes(window):
 # ---------------- 指标列 ----------------
 def test_metric_columns_add_remove_and_persist(window):
     w, settings, _devices = window
-    assert w.stat_table.columnCount() == 6
+    assert w.stat_table.columnCount() == 7
+    assert [w.stat_table.horizontalHeaderItem(c).text() for c in (2, 3, 6)] == [
+        "CPU%", "CPU 规范化(%)", "采样"]
     w._add_metric_column("java_heap")
     w._add_metric_column("native_heap")
     w._add_metric_column("java_heap")  # 重复添加应被忽略
-    assert w.stat_table.columnCount() == 8
+    assert w.stat_table.columnCount() == 9
     assert w.metric_col_btn.text() == "指标列(2)"
     assert "Java Heap" in w.metric_info_label.text()
     assert "Native Heap" in w.metric_info_label.text()
     assert settings.value("extra_metrics") == "java_heap,native_heap"
 
     w._remove_metric_column("java_heap")
-    assert w.stat_table.columnCount() == 7
+    assert w.stat_table.columnCount() == 8
     assert w.metric_col_btn.text() == "指标列(1)"
     assert "Java Heap" not in w.metric_info_label.text()
 
     w2 = make_window(settings)
     try:
         assert w2._extra_metrics == ["native_heap"]
-        assert w2.stat_table.horizontalHeaderItem(6).text() == "Native Heap(MB)"
+        assert w2.stat_table.horizontalHeaderItem(7).text() == "Native Heap(MB)"
     finally:
         close_window(w2)
 
@@ -196,8 +208,50 @@ def test_metric_column_values_match_fixed_column_format(window):
     feed_sample(w, "SERIAL_A", 1.0, java_heap=20480)
     assert w.stat_table.item(0, 1).text() == "100.0"  # 102400 KB -> MB
     # 动态列曾显示成 "20.0 MB"，与不带单位的固定列不一致
-    assert w.stat_table.item(0, 6).text() == "20.0"
-    assert w.stat_table.item(0, 5).text() == "1"
+    assert w.stat_table.item(0, 7).text() == "20.0"
+    assert w.stat_table.item(0, 6).text() == "1"
+    # 规范化 CPU 与 CPU% 并列；该帧没有带回它时显示「—」而不是 0
+    assert (w.stat_table.item(0, 2).text(), w.stat_table.item(0, 3).text()) == ("10.0", "—")
+    feed_sample(w, "SERIAL_A", 2.0, cpu=140, cpu_norm=65.4)
+    assert (w.stat_table.item(0, 2).text(), w.stat_table.item(0, 3).text()) == ("140.0", "65.4")
+
+
+def test_normalized_cpu_curve_sits_beside_cpu_percent(window):
+    w, _settings, devices = window
+    start_monitoring(w, devices)
+    curve = w.plot_panel.curves["SERIAL_A:cpu_norm"]
+    assert curve.isVisible() and "SERIAL_A:cpu_norm" in w.plot_panel.legend_entries
+    assert w.plot_panel._axis_map["SERIAL_A:cpu_norm"] is True  # 与 CPU% 同在右轴
+    feed_sample(w, "SERIAL_A", 1.0, cpu=100, cpu_norm=47.5)
+    feed_sample(w, "SERIAL_A", 2.0, cpu=120)
+    ys = list(curve.yData)
+    assert len(ys) == 2 and ys[0] == 47.5 and math.isnan(ys[1])
+    w.curve_checks["cpu_norm"].setChecked(False)
+    assert not curve.isVisible()
+    w.curve_checks["cpu_norm"].setChecked(True)
+    assert curve.isVisible()
+    # 多设备对比模式只画各机 PSS 与 CPU%，不因新增指标而改变
+    start_monitoring(w, devices, ("A", "B"))
+    assert "A:cpu_norm" not in w.plot_panel.curves
+
+
+def test_stopped_window_keeps_default_width_with_the_full_legend(window, qapp):
+    """停止监控后设备列表与图例同行：新增曲线不能把默认窗口撑宽。
+
+    字体较宽的环境里图例文字会以省略号收尾；真实显示环境下 10 条曲线完整显示，
+    这一点按真实环境渲染核对过。
+    """
+    w, _settings, devices = window
+    w.show()
+    start_monitoring(w, devices)
+    feed_sample(w, "SERIAL_A", 1.0, cpu=120, cpu_norm=56)
+    w.on_stop()
+    for _ in range(3):
+        qapp.processEvents()
+    assert len(w.plot_panel.legend_entries) == 10
+    assert not w.device_group.isHidden() and not w.plot_panel.legend_bar.isHidden()
+    assert w.minimumSizeHint().width() <= 1240
+    assert w.width() == 1240
 
 
 # ---------------- 开关是否真正起作用 ----------------
@@ -399,7 +453,9 @@ def test_snapshot_is_saved_on_stop_and_restored_in_a_new_window(window):
         # 恢复值曾被再次除以 1024，200 MB 显示成 0.2
         assert w2.stat_table.item(0, 1).text() == "200.0"
         assert w2.stat_table.item(0, 1).text() == w.stat_table.item(0, 1).text()
-        assert w2.stat_table.item(0, 5).text() == "2"
+        assert w2.stat_table.item(0, 6).text() == "2"
+        # 旧版快照与未测得的规范化 CPU 都显示「—」，与表格、读数的口径一致
+        assert w2.stat_table.item(0, 3).text() == w.stat_table.item(0, 3).text() == "—"
     finally:
         close_window(w2)
 
@@ -421,7 +477,7 @@ def test_snapshot_with_unreadable_number_treats_it_as_zero(qapp, settings, no_ad
     try:
         assert w.stat_table.rowCount() == 1
         assert w.stat_table.item(0, 1).text() == "0.0"
-        assert w.stat_table.item(0, 5).text() == "4"
+        assert w.stat_table.item(0, 6).text() == "4"
     finally:
         close_window(w)
 
@@ -433,7 +489,7 @@ def test_snapshot_with_one_damaged_entry_still_shows_the_others(qapp, settings, 
         assert w.stat_table.rowCount() == 1
         assert w.stat_table.item(0, 0).text() == "GOOD"
         assert w.stat_table.item(0, 1).text() == "200.0"
-        assert w.stat_table.item(0, 5).text() == "3"
+        assert w.stat_table.item(0, 6).text() == "3"
     finally:
         close_window(w)
 

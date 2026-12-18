@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# PyInstaller
+build/
+dist/
+
+# 临时验证产物
+_*.xlsx
+_*.html
+_*.csv
+_*.png

@@ -1,0 +1,25 @@
+{
+  "typeCheckingMode": "basic",
+  "exclude": [
+    "build",
+    "dist",
+    "tests",
+    "__pycache__",
+    ".codebuddy"
+  ],
+  "reportMissingModuleSource": false,
+  "reportMissingTypeStubs": false,
+  "reportMissingImports": false,
+  "reportMissingParameterType": false,
+  "reportMissingReturnType": false,
+  "reportUnknownParameterType": false,
+  "reportUnknownArgumentType": false,
+  "reportUnknownMemberType": false,
+  "reportUnknownVariableType": false,
+  "reportUnknownLambdaType": false,
+  "reportAny": false,
+  "reportImplicitStringConcatenation": false,
+  "reportUnusedCallResult": false,
+  "reportUnusedFunction": false,
+  "reportUnnecessaryIsInstance": false
+}

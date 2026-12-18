@@ -3,11 +3,13 @@
 import csv
 import io
 import math
+import shutil
 import sys
 from unittest.mock import Mock
 
 import pytest
 
+import mem_monitor
 import memtool_cli
 from mem_monitor import AppNotRunningError, MemMonitor, parse_meminfo, validate_package
 
@@ -268,6 +270,7 @@ def test_stream_script_slices_interval_and_reads_frequencies(monkeypatch, interv
     """间隔以整百分秒按截止时间切片；频率来自各核 cpufreq 节点，随每段样本输出。"""
     popen = Mock(return_value=Mock(poll=lambda: None))
     monkeypatch.setattr("mem_monitor.subprocess.Popen", popen)
+    monkeypatch.setattr(mem_monitor, "find_adb", lambda: "adb")  # 用例不依赖本机是否安装了 adb
     m = MemMonitor("com.test")
     m.interval = interval
     m.start_stream()
@@ -277,6 +280,116 @@ def test_stream_script_slices_interval_and_reads_frequencies(monkeypatch, interv
                      'print -r -- "$1"', 'sleep "$whole.$frac"'):
         assert expected in script
     assert "sleep \"$interval\"" not in script
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="发布包只在 Windows 上随程序附带 adb")
+class TestFindAdb:
+    """查找顺序：PATH 优先，其次程序所在目录，再次工程目录；都没有时说明怎样补上。"""
+
+    @staticmethod
+    def no_adb_on_path(monkeypatch):
+        monkeypatch.setattr(shutil, "which", lambda name: None)
+
+    @staticmethod
+    def put_adb(folder, names=mem_monitor.ADB_FILES):
+        folder.mkdir(parents=True)
+        for name in names:
+            (folder / name).write_bytes(b"")
+
+    @staticmethod
+    def nowhere_else(monkeypatch, tmp_path):
+        monkeypatch.setattr(sys, "executable", str(tmp_path / "python" / "python.exe"))
+        monkeypatch.setattr(mem_monitor, "__file__", str(tmp_path / "src" / "mem_monitor.py"))
+
+    def test_adb_on_path_wins_over_the_copy_beside_the_program(self, monkeypatch, tmp_path):
+        self.put_adb(tmp_path / "app")
+        monkeypatch.setattr(sys, "executable", str(tmp_path / "app" / "MemTool.exe"))
+        monkeypatch.setattr(shutil, "which", lambda name: str(tmp_path / "sdk" / "adb.exe"))
+        assert mem_monitor.find_adb() == str(tmp_path / "sdk" / "adb.exe")
+
+    def test_falls_back_to_the_directory_of_the_program(self, monkeypatch, tmp_path):
+        self.no_adb_on_path(monkeypatch)
+        self.put_adb(tmp_path / "app")
+        monkeypatch.setattr(sys, "executable", str(tmp_path / "app" / "MemTool.exe"))
+        monkeypatch.setattr(mem_monitor, "__file__", str(tmp_path / "src" / "mem_monitor.py"))
+        assert mem_monitor.find_adb() == str(tmp_path / "app" / "adb.exe")
+
+    def test_falls_back_to_the_project_directory_when_run_from_source(self, monkeypatch, tmp_path):
+        self.no_adb_on_path(monkeypatch)
+        self.nowhere_else(monkeypatch, tmp_path)
+        self.put_adb(tmp_path / "src")
+        assert mem_monitor.find_adb() == str(tmp_path / "src" / "adb.exe")
+
+    def test_copy_beside_the_program_needs_both_dlls(self, monkeypatch, tmp_path):
+        self.no_adb_on_path(monkeypatch)
+        self.put_adb(tmp_path / "app", ("adb.exe", "AdbWinApi.dll"))
+        monkeypatch.setattr(sys, "executable", str(tmp_path / "app" / "MemTool.exe"))
+        monkeypatch.setattr(mem_monitor, "__file__", str(tmp_path / "src" / "mem_monitor.py"))
+        with pytest.raises(mem_monitor.AdbNotFoundError, match="AdbWinUsbApi.dll"):
+            mem_monitor.find_adb()
+
+    def test_missing_everywhere_explains_how_to_fix_it(self, monkeypatch, tmp_path):
+        self.no_adb_on_path(monkeypatch)
+        self.nowhere_else(monkeypatch, tmp_path)
+        with pytest.raises(mem_monitor.AdbNotFoundError, match="同一目录"):
+            mem_monitor.find_adb()
+
+
+def test_adb_commands_use_the_resolved_executable(monkeypatch):
+    resolved = str("C:/tools/platform-tools/adb.exe")
+    monkeypatch.setattr(mem_monitor, "find_adb", lambda: resolved)
+    check_output = Mock(return_value=b"List of devices attached\n")
+    monkeypatch.setattr(mem_monitor.subprocess, "check_output", check_output)
+    assert MemMonitor.list_devices() == []
+    assert check_output.call_args.args[0][0] == resolved
+    assert MemMonitor("com.test", "SERIAL")._adb_cmd("shell", "x") == [
+        resolved, "-s", "SERIAL", "shell", "x"]
+
+
+def test_missing_adb_is_reported_by_every_adb_command(monkeypatch):
+    def missing():
+        raise mem_monitor.AdbNotFoundError("未找到 adb.exe")
+
+    monkeypatch.setattr(mem_monitor, "find_adb", missing)
+    for call in (MemMonitor.list_devices, MemMonitor.restart_adb,
+                 lambda: MemMonitor.connect_wireless("192.168.1.5:5555"),
+                 lambda: MemMonitor.list_packages("SERIAL"),
+                 lambda: MemMonitor("com.test", "SERIAL").start_stream()):
+        with pytest.raises(mem_monitor.AdbNotFoundError, match="未找到 adb.exe"):
+            call()
+
+
+def test_adb_version_reports_whether_adb_runs(monkeypatch):
+    resolved = str("C:/release/adb.exe")
+    monkeypatch.setattr(mem_monitor, "find_adb", lambda: resolved)
+    run = Mock(return_value=Mock(returncode=0, stdout="Android Debug Bridge version 1.0.41\n",
+                                 stderr=""))
+    monkeypatch.setattr(mem_monitor.subprocess, "run", run)
+    ok, output = mem_monitor.adb_version()
+    assert ok and "Android Debug Bridge" in output
+    assert run.call_args.args[0][0] == resolved
+    run.return_value = Mock(returncode=1, stdout="", stderr="error: unknown host device")
+    assert mem_monitor.adb_version() == (False, "error: unknown host device")
+
+
+def test_check_adb_writes_a_report_and_returns_an_exit_code(monkeypatch, tmp_path):
+    import main as entry
+
+    report = tmp_path / "check.txt"
+    resolved = str("C:/release/adb.exe")
+    monkeypatch.setattr(entry, "find_adb", lambda: resolved)
+    monkeypatch.setattr(entry, "adb_version", lambda: (True, "Android Debug Bridge version 1.0.41"))
+    assert entry.check_adb(str(report)) == 0
+    text = report.read_text(encoding="utf-8")
+    assert "通过" in text and resolved in text
+
+    def missing():
+        raise mem_monitor.AdbNotFoundError("未找到 adb.exe")
+
+    monkeypatch.setattr(entry, "find_adb", missing)
+    assert entry.check_adb(str(report)) == 1
+    text = report.read_text(encoding="utf-8")
+    assert "未通过" in text and "未找到 adb.exe" in text
 
 
 class TestParseBat:

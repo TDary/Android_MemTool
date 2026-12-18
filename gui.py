@@ -11,8 +11,8 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 from events_watcher import EventWatcher
 from exporters import LABELS, UNITS
-from mem_monitor import (ALL_KEYS, CPU_KEYS, MEM_KEYS, AppNotRunningError, MemMonitor,
-                         validate_package)
+from mem_monitor import (ALL_KEYS, CPU_KEYS, MEM_KEYS, AdbNotFoundError, AppNotRunningError,
+                         MemMonitor, validate_package)
 from plot_panel import ALERT_COLOR, PlotPanel
 from session_health import SessionHealth
 from session_store import SessionStore
@@ -59,7 +59,7 @@ DEVICE_COLORS = [color for _, _, color in LEFT_METRICS]
 
 HISTORY_LEN = 3600  # 缓存的历史数据点数（1s 间隔约 1 小时）
 
-APP_VERSION = "2.9.0"
+APP_VERSION = "2.10.0"
 
 # 卡片边框以内的水平留白；折叠卡片的外层布局占用其中 2px。
 CARD_GUTTER = 14
@@ -621,17 +621,23 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---------------- 设备 / 应用列表 ----------------
     def _list_devices(self):
-        """安全获取设备列表，异常时返回空列表。"""
+        """安全获取设备列表，异常时返回空列表；缺少 adb 时把原因交给调用方显示。"""
         try:
             return MemMonitor.list_devices()
+        except AdbNotFoundError:
+            raise
         except Exception:  # noqa: BLE001
             return []
 
     def refresh_devices(self, auto_retry=True):
         self.connection_chip.set_status("busy", "正在检测设备")
         QtWidgets.QApplication.processEvents()
-        devices = self._list_devices()
-        if auto_retry and not any(d[1] == "device" for d in devices):
+        try:
+            devices, adb_problem = self._list_devices(), ""
+        except AdbNotFoundError as exc:
+            devices, adb_problem = [], str(exc)
+        # 没有 adb 时重启服务无济于事：只提示怎样补上
+        if not adb_problem and auto_retry and not any(d[1] == "device" for d in devices):
             # 枚举不到设备时自动重启一次 adb server（长时间运行后 server 易僵死）
             self._show_status("未检测到在线设备，正在重启 ADB 服务后重试 ...")
             QtWidgets.QApplication.processEvents()
@@ -645,10 +651,10 @@ class MainWindow(QtWidgets.QMainWindow):
         online = [d for d in devices if d[1] == "device"]
         offline = [d for d in devices if d[1] != "device"]
         if not online:
-            msg = "未检测到在线设备，请检查数据线与 USB 调试授权"
+            msg = adb_problem or "未检测到在线设备，请检查数据线与 USB 调试授权"
             if offline:
                 msg += "（有 %d 台处于 offline/未授权，请在手机上确认授权弹窗）" % len(offline)
-            self._listed_connection = ("disconnected", "ADB 未连接", msg)
+            self._listed_connection = ("disconnected", "未找到 ADB" if adb_problem else "ADB 未连接", msg)
             self._refresh_connection_health()
             self._show_status(msg)
             return

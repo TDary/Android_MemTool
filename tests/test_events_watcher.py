@@ -103,6 +103,8 @@ def test_gc_requires_full_process_tag_and_never_reuses_pid(capture):
 
 def fake_run(watch, monkeypatch, lines):
     proc = Mock(stdout=io.BytesIO(("\n".join(lines) + "\n").encode()))
+    # 用例不依赖这台机器是否安装了 adb：固定按名字调用
+    monkeypatch.setattr(ew, "find_adb", lambda: "adb")
     popen = Mock(return_value=proc)
     monkeypatch.setattr(ew.subprocess, "Popen", popen)
     errors = []

@@ -522,6 +522,25 @@ def test_automatic_retry_uses_gentle_restart(window, monkeypatch):
     assert calls == [False]
 
 
+def test_missing_adb_is_explained_instead_of_blaming_the_cable(window, monkeypatch):
+    w, _settings, _devices = window
+    hint = "未找到 adb.exe。请把发布包里的 adb.exe、AdbWinApi.dll、AdbWinUsbApi.dll 放到本程序的同一目录。"
+
+    def missing():
+        raise gui.AdbNotFoundError(hint)
+
+    monkeypatch.setattr(w, "_list_devices", missing)
+    monkeypatch.setattr(gui.MemMonitor, "restart_adb",
+                        staticmethod(lambda force=False: pytest.fail("没有 adb 时重启服务没有意义")))
+    w.refresh_devices(auto_retry=True)
+    # 提示曾写成「请检查数据线与 USB 调试授权」，把缺少 adb 的人引向错误的方向
+    assert w.connection_chip.property("state") == "disconnected"
+    assert "未找到 ADB" in w.connection_chip.text()
+    assert w.connection_chip.toolTip() == hint
+    assert w.statusBar().currentMessage() == hint
+    assert w.device_list.count() == 0
+
+
 def test_manual_restart_needs_confirmation_then_forces(window, monkeypatch):
     calls = []
     monkeypatch.setattr(gui.MemMonitor, "restart_adb",

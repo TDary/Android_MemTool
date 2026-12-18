@@ -85,6 +85,21 @@ python -m pytest tests/ -q
 pip install -r requirements.txt
 ```
 
+程序通过 adb 与手机通信，电脑上需要有 adb，三种方式任选其一：
+
+- 使用 GitHub Release 里的压缩包：解压后 `MemTool.exe` 与 `adb.exe`、`AdbWinApi.dll`、`AdbWinUsbApi.dll` 在同一个目录，不需要再安装别的东西；
+- 电脑上已安装 Android SDK Platform-Tools 并加入 PATH（例如装有 Android Studio），程序会直接使用；
+- 手动把上面三个文件放到 `MemTool.exe` 的同一目录（直接运行源码时放到工程目录）。
+
+找不到 adb 时，状态灯会提示「未找到 ADB」以及怎样补上。用 USB 线连接手机时，电脑上还需要这台手机的 ADB 驱动；无线调试不需要驱动。
+
+可以用下面的命令自检 adb 是否可用，退出码 0 表示通过。打包后的程序没有控制台，可以把结果写到指定的文件：
+
+```bash
+python main.py --check-adb
+MemTool.exe --check-adb adb-check.txt
+```
+
 ## 运行
 
 ### GUI
@@ -136,6 +151,7 @@ python memtool_cli.py -p com.example.app -s SERIAL -i 1 -d 600 -o result.csv
 - 无线连接需设备端已在「无线调试」中完成配对；WiFi 质量影响采样稳定性
 - 多设备对比模式下图表仅绘制各机 PSS + CPU（其余指标仍完整记录并导出）
 - 泄漏结论基于 PSS 线性趋势的启发式判定，用于辅助定位，不能替代代码层面的泄漏分析
+- 程序没有做代码签名：从网络下载的 exe 首次运行时，Windows 可能提示「已保护你的电脑」，选择「更多信息 → 仍要运行」
 
 ## 打包为 exe（可选）
 
@@ -155,9 +171,11 @@ pyinstaller MemTool.spec --noconfirm
 仓库自带 GitHub Actions 工作流（`.github/workflows/release.yml`），不需要在本机准备打包环境：
 
 1. 把 `gui.py` 的 `APP_VERSION` 改成新的版本号并提交；
-2. 推送同名的版本标签，例如 `git tag v2.9.0 && git push origin v2.9.0`；
-3. GitHub 会在 Windows 机器上安装依赖、跑逻辑测试、打包并对 exe 做启动检查，然后生成一个**草稿 Release**，
-   附带 `MemTool-v<版本号>-windows-x64.exe`；
+2. 推送同名的版本标签，例如 `git tag v2.10.0 && git push origin v2.10.0`；
+3. GitHub 会在 Windows 机器上安装依赖、跑逻辑测试、从 Google 官方地址下载 adb 并与程序打成压缩包，然后在 PATH 没有 adb 的条件下
+   启动程序、自检 adb，通过后生成一个**草稿 Release**，附带 `MemTool-v<版本号>-windows-x64.zip`；
 4. 在仓库的 Releases 页面下载试用，确认无误后点击发布。
 
-标签与 `APP_VERSION` 不一致时工作流会直接失败。也可以在 Actions 页面手动运行，产物保存在该次运行的 Artifacts 中，不会创建 Release。
+压缩包里是 `MemTool.exe` 和 adb 的三个文件，解压后即可在没装 adb 的电脑上使用。标签与 `APP_VERSION` 不一致时工作流会直接失败。
+下载到的 platform-tools 压缩包会与工作流里固定的 SHA-256 核对，Google 发布新版后构建会报错，核对无误后更新该哈希即可。
+也可以在 Actions 页面手动运行，产物保存在该次运行的 Artifacts 中，不会创建 Release。

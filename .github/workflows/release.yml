@@ -1,10 +1,10 @@
 # 在 GitHub 的 Windows 机器上打包，不需要在本机准备打包环境。
 #
-# - 推送 v* 标签（例如 v2.9.0，须与 gui.py 的 APP_VERSION 一致）：安装依赖、跑逻辑测试、
-#   打包并对 exe 做启动检查，然后生成一个草稿 Release，附带带版本号的 exe。
-#   在仓库的 Releases 页面下载试用、确认无误后点击发布。
-#   想改成推送标签后直接发布，把下面 gh release create 的 --draft 去掉即可。
-# - 在 Actions 页面手动运行：流程相同，但产物只保存在本次运行的 Artifacts 里，不创建 Release。
+# - 推送 v* 标签（例如 v2.10.0，须与 gui.py 的 APP_VERSION 一致）：安装依赖、跑逻辑测试、
+#   从 Google 官方地址下载 adb，与打包出的 MemTool.exe 一起做成 zip；在 PATH 没有 adb 的
+#   条件下启动程序并自检 adb，通过后生成一个草稿 Release。在仓库的 Releases 页面下载试用、
+#   确认无误后点击发布。想改成推送标签后直接发布，把 gh release create 的 --draft 去掉即可。
+# - 在 Actions 页面手动运行：流程相同，但 zip 只保存在本次运行的 Artifacts 里，不创建 Release。
 name: 打包发布
 
 on:
@@ -16,12 +16,20 @@ on:
 permissions:
   contents: write
 
+env:
+  # Google 官方的 Android SDK Platform-Tools（Windows）。Google 更新这个地址的内容后哈希会变，
+  # 构建会明确报错：确认新版可用后，把 PLATFORM_TOOLS_SHA256 换成新的 SHA-256 即可。
+  PLATFORM_TOOLS_URL: https://dl.google.com/android/repository/platform-tools-latest-windows.zip
+  PLATFORM_TOOLS_SHA256: 89d108360a3bf2924d3bea837239edaccc22fd6ff5befd3787c4348a9fe4f09d
+
 jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # 发布说明里的「完整改动」链接需要历史标签
 
       - uses: actions/setup-python@v5
         with:
@@ -50,28 +58,85 @@ jobs:
           }
           "version=$version" >> $env:GITHUB_OUTPUT
 
+      # 发布包自带 adb，没有安装 adb 的电脑解压后即可使用
+      - name: 下载 adb
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri $env:PLATFORM_TOOLS_URL -OutFile platform-tools.zip
+          $hash = (Get-FileHash platform-tools.zip -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:PLATFORM_TOOLS_SHA256) {
+            throw "platform-tools 压缩包的 SHA-256 是 $hash，与固定值不一致（Google 可能发布了新版）。请核对后更新 PLATFORM_TOOLS_SHA256"
+          }
+          Expand-Archive platform-tools.zip -DestinationPath platform-tools
+          foreach ($name in "adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll") {
+            if (-not (Test-Path "platform-tools/platform-tools/$name")) { throw "压缩包里没有 $name" }
+          }
+
       - name: 打包
         run: python -m PyInstaller MemTool.spec --noconfirm
+
+      # 发布包就是用户解压后得到的目录：程序与 adb 的三个文件放在一起
+      - name: 组装发布包
+        shell: pwsh
+        run: |
+          $name = "MemTool-v${{ steps.version.outputs.version }}-windows-x64"
+          New-Item -ItemType Directory -Path $name | Out-Null
+          Copy-Item dist/MemTool.exe $name
+          Copy-Item platform-tools/platform-tools/adb.exe, platform-tools/platform-tools/AdbWinApi.dll, platform-tools/platform-tools/AdbWinUsbApi.dll $name
+          Compress-Archive -Path $name -DestinationPath "dist/$name.zip"
+          Get-ChildItem $name | Select-Object Name, Length | Format-Table | Out-String | Write-Host
 
       # 不显示窗口地启动一次：缺少运行库或 Qt 插件的打包产物会在启动阶段退出
       - name: 启动检查
         shell: pwsh
         run: |
           $env:QT_QPA_PLATFORM = "offscreen"
-          $process = Start-Process -FilePath dist/MemTool.exe -PassThru
+          $process = Start-Process -FilePath "MemTool-v${{ steps.version.outputs.version }}-windows-x64/MemTool.exe" -PassThru
           Start-Sleep -Seconds 15
           if ($process.HasExited) { throw "MemTool.exe 启动后提前退出，退出码 $($process.ExitCode)" }
           taskkill /PID $process.Id /T /F | Out-Null
 
-      # Release 里的文件名带版本号，避免不同版本之间混淆
-      - name: 重命名产物
+      # 模拟没装 adb 的电脑：从 PATH 里去掉所有 adb，确认程序用的是发布包里自带的那一份
+      - name: adb 自检
         shell: pwsh
-        run: Copy-Item dist/MemTool.exe "dist/MemTool-v${{ steps.version.outputs.version }}-windows-x64.exe"
+        run: |
+          $env:PATH = ($env:PATH -split ";" | Where-Object { $_ -and -not (Test-Path (Join-Path $_ "adb.exe")) }) -join ";"
+          if (Get-Command adb -ErrorAction SilentlyContinue) { throw "PATH 中仍然能找到 adb，自检的前提不成立" }
+          $name = "MemTool-v${{ steps.version.outputs.version }}-windows-x64"
+          $report = Join-Path $PWD "adb-check.txt"
+          $process = Start-Process -FilePath "$name/MemTool.exe" -ArgumentList "--check-adb", "`"$report`"" -PassThru
+          Wait-Process -Id $process.Id -Timeout 120 -ErrorAction SilentlyContinue
+          if (-not $process.HasExited) {
+            taskkill /PID $process.Id /T /F | Out-Null
+            throw "adb 自检超时"
+          }
+          $text = Get-Content $report -Encoding UTF8 -Raw
+          Write-Host $text
+          if ($process.ExitCode -ne 0) { throw "adb 自检未通过，退出码 $($process.ExitCode)" }
+          if ($text -notmatch [regex]::Escape("$name\adb.exe")) { throw "自检使用的不是发布包里的 adb" }
+
+      - name: 生成发布说明
+        shell: pwsh
+        run: |
+          $revision = (Select-String -Path platform-tools/platform-tools/source.properties -Pattern "^Pkg.Revision=(.+)$").Matches[0].Groups[1].Value
+          $notes = @(
+            "解压后运行 MemTool.exe。压缩包内自带 adb（Android SDK Platform-Tools $revision），不需要另外安装。",
+            "",
+            "- 用 USB 线连接手机：电脑上需要有这台手机的 ADB 驱动，并在手机上允许 USB 调试。",
+            "- 也可以使用无线调试：手机完成无线调试配对后，在程序的「设备工具」里连接。",
+            "- 程序没有做代码签名，首次运行时 Windows 可能提示「已保护你的电脑」，选择「更多信息 → 仍要运行」。"
+          )
+          $previous = git describe --tags --abbrev=0 "HEAD~1" 2>$null
+          if ($previous) {
+            $notes += ""
+            $notes += "完整改动：https://github.com/$env:GITHUB_REPOSITORY/compare/$previous...$env:GITHUB_REF_NAME"
+          }
+          Set-Content -Path release-notes.md -Value $notes -Encoding UTF8
 
       - uses: actions/upload-artifact@v4
         with:
           name: MemTool-v${{ steps.version.outputs.version }}-windows-x64
-          path: dist/MemTool-v*-windows-x64.exe
+          path: dist/MemTool-v*-windows-x64.zip
           if-no-files-found: error
 
       - name: 创建草稿 Release
@@ -79,7 +144,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >
-          gh release create "$env:GITHUB_REF_NAME"
-          "dist/MemTool-v${{ steps.version.outputs.version }}-windows-x64.exe"
-          --draft --generate-notes --title "MemTool v${{ steps.version.outputs.version }}"
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $asset = "dist/MemTool-v${version}-windows-x64.zip"
+          gh release create "$env:GITHUB_REF_NAME" $asset --draft --title "MemTool v${version}" --notes-file release-notes.md

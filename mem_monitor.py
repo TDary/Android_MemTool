@@ -18,12 +18,63 @@ CPU 指标（单核 = 100%，多线程可超过 100%）：
 
 import math
 import re
+import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 # Windows 下隐藏 subprocess 弹出的控制台窗口（每秒采样的黑框就是它）
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+# 发布包随 MemTool.exe 一起提供的 adb 文件（取自 Android SDK Platform-Tools for Windows）
+ADB_FILES = ("adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")
+
+
+class AdbNotFoundError(RuntimeError):
+    """电脑上找不到可用的 adb；提示里说明怎样补上。"""
+
+
+def _adb_missing_hint(detail=""):
+    if sys.platform == "win32":
+        tail = ("请把发布包里的 adb.exe、AdbWinApi.dll、AdbWinUsbApi.dll 放到本程序的同一目录，"
+                "或安装 Android SDK Platform-Tools 并加入 PATH。")
+    else:
+        tail = "请安装 Android 平台工具（adb）并加入 PATH。"
+    return detail + tail
+
+
+def find_adb():
+    """返回可用的 adb 可执行文件路径；找不到时抛出 AdbNotFoundError。
+
+    先用 PATH 里的 adb：与这台电脑上其他工具（如 Android Studio）共用同一个版本，
+    避免不同版本的 adb 客户端反复重启 adb server。
+    其次查找程序所在目录和工程目录：发布包把 adb 放在 MemTool.exe 旁边，
+    没有安装 adb 的电脑解压后即可使用。
+    """
+    found = shutil.which("adb")
+    if found:
+        return found
+    # Windows 的 adb 还依赖同目录下的两个 DLL；其他平台只需 adb 本身
+    required = ADB_FILES if sys.platform == "win32" else ("adb",)
+    for folder in (Path(sys.executable).resolve().parent, Path(__file__).resolve().parent):
+        if not (folder / required[0]).is_file():
+            continue
+        missing = [name for name in required[1:] if not (folder / name).is_file()]
+        if missing:
+            raise AdbNotFoundError(_adb_missing_hint(
+                "目录 %s 下的 adb 缺少 %s，无法运行。\n" % (folder, "、".join(missing))))
+        return str(folder / required[0])
+    raise AdbNotFoundError(_adb_missing_hint())
+
+
+def adb_version():
+    """运行 `adb version`，返回 (是否可用, 输出文本)；用于自检发布包里的 adb 能否运行。"""
+    result = subprocess.run([find_adb(), "version"], capture_output=True, text=True, timeout=20,
+                            encoding="utf-8", errors="replace", creationflags=_NO_WINDOW)
+    output = (result.stdout or result.stderr).strip()
+    return result.returncode == 0 and "Android Debug Bridge" in output, output
+
 
 # 内存指标字段（单位 KB）
 MEM_KEYS = [
@@ -129,7 +180,7 @@ class MemMonitor:
     @staticmethod
     def list_devices():
         """返回可用设备列表 [(serial, state), ...]。"""
-        out = subprocess.check_output(["adb", "devices"], timeout=10, creationflags=_NO_WINDOW).decode("utf-8", "ignore")
+        out = subprocess.check_output([find_adb(), "devices"], timeout=10, creationflags=_NO_WINDOW).decode("utf-8", "ignore")
         devices = []
         for line in out.strip().splitlines()[1:]:
             line = line.strip()
@@ -161,10 +212,11 @@ class MemMonitor:
                 subprocess.run(["pkill", "-x", "adb"], timeout=15,
                                creationflags=_NO_WINDOW, capture_output=True)
         else:
-            subprocess.run(["adb", "kill-server"], timeout=15,
+            adb = find_adb()
+            subprocess.run([adb, "kill-server"], timeout=15,
                            creationflags=_NO_WINDOW, capture_output=True)
         time.sleep(1)
-        subprocess.run(["adb", "start-server"], timeout=30,
+        subprocess.run([find_adb(), "start-server"], timeout=30,
                        creationflags=_NO_WINDOW, capture_output=True)
 
     @staticmethod
@@ -175,7 +227,7 @@ class MemMonitor:
         如 "connected to 192.168.1.5:5555" 或 "cannot connect to ..."。
         """
         r = subprocess.run(
-            ["adb", "connect", addr], timeout=15,
+            [find_adb(), "connect", addr], timeout=15,
             creationflags=_NO_WINDOW, capture_output=True,
         )
         msg = (r.stdout or b"").decode("utf-8", "ignore").strip()
@@ -188,7 +240,7 @@ class MemMonitor:
     @staticmethod
     def list_packages(serial=None, third_party_only=True):
         """列出设备上的应用包名，按字母排序。"""
-        cmd = ["adb"]
+        cmd = [find_adb()]
         if serial:
             cmd += ["-s", serial]
         cmd += ["shell", "pm", "list", "packages"]
@@ -202,7 +254,7 @@ class MemMonitor:
 
     # ---------------- 实例方法 ----------------
     def _adb_cmd(self, *args):
-        cmd = ["adb"]
+        cmd = [find_adb()]
         if self.serial:
             cmd += ["-s", self.serial]
         cmd += list(args)

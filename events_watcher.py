@@ -10,7 +10,7 @@ import time
 
 from PyQt5 import QtCore
 
-from mem_monitor import validate_package
+from mem_monitor import find_adb, validate_package
 
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 # threadtime + epoch：设备时间只用于筛旧日志/关联相邻记录，不用作图表时间。
@@ -58,7 +58,7 @@ class EventWatcher(QtCore.QThread):
                    "-v", "threadtime", "-v", "epoch", "-v", "usec", "-e", candidates, "*:I"]
         script = ('since=$(date +%s.%N) || exit 1; printf "MEMTOOL_SINCE=%s\\n" "$since"; '
                   'exec logcat -T "$since" ' + " ".join(shlex.quote(s) for s in options))
-        return ["adb"] + (["-s", self.serial] if self.serial else []) + ["shell", script]
+        return [find_adb()] + (["-s", self.serial] if self.serial else []) + ["shell", script]
 
     def run(self):
         if self._stopped.is_set():

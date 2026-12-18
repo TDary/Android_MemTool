@@ -1,0 +1,85 @@
+# 在 GitHub 的 Windows 机器上打包，不需要在本机准备打包环境。
+#
+# - 推送 v* 标签（例如 v2.9.0，须与 gui.py 的 APP_VERSION 一致）：安装依赖、跑逻辑测试、
+#   打包并对 exe 做启动检查，然后生成一个草稿 Release，附带带版本号的 exe。
+#   在仓库的 Releases 页面下载试用、确认无误后点击发布。
+#   想改成推送标签后直接发布，把下面 gh release create 的 --draft 去掉即可。
+# - 在 Actions 页面手动运行：流程相同，但产物只保存在本次运行的 Artifacts 里，不创建 Release。
+name: 打包发布
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# 创建 Release 并上传文件需要写权限
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+
+      # 打包工具与图表库固定为本机验证过的版本，保证云端产物与本机打包的行为一致
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt "pyinstaller==6.22.2" "pyqtgraph==0.14.0" "pytest==8.0.0"
+
+      # 只跑与界面无关的测试：界面测试的尺寸断言依赖本机字体，云端机器的字体不同
+      - name: 逻辑测试
+        run: python -m pytest tests/test_mem_monitor.py tests/test_session_store.py tests/test_exporters.py -q
+
+      - name: 读取版本号并核对标签
+        id: version
+        shell: pwsh
+        run: |
+          $match = Select-String -Path gui.py -Pattern '^APP_VERSION = "(.+)"' | Select-Object -First 1
+          if (-not $match) { throw "gui.py 中找不到 APP_VERSION" }
+          $version = $match.Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF -like "refs/tags/*" -and $env:GITHUB_REF -ne "refs/tags/v$version") {
+            throw "标签 $env:GITHUB_REF_NAME 与 gui.py 中的版本号 v$version 不一致，请先修改 APP_VERSION"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: 打包
+        run: python -m PyInstaller MemTool.spec --noconfirm
+
+      # 不显示窗口地启动一次：缺少运行库或 Qt 插件的打包产物会在启动阶段退出
+      - name: 启动检查
+        shell: pwsh
+        run: |
+          $env:QT_QPA_PLATFORM = "offscreen"
+          $process = Start-Process -FilePath dist/MemTool.exe -PassThru
+          Start-Sleep -Seconds 15
+          if ($process.HasExited) { throw "MemTool.exe 启动后提前退出，退出码 $($process.ExitCode)" }
+          taskkill /PID $process.Id /T /F | Out-Null
+
+      # Release 里的文件名带版本号，避免不同版本之间混淆
+      - name: 重命名产物
+        shell: pwsh
+        run: Copy-Item dist/MemTool.exe "dist/MemTool-v${{ steps.version.outputs.version }}-windows-x64.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MemTool-v${{ steps.version.outputs.version }}-windows-x64
+          path: dist/MemTool-v*-windows-x64.exe
+          if-no-files-found: error
+
+      - name: 创建草稿 Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$env:GITHUB_REF_NAME"
+          "dist/MemTool-v${{ steps.version.outputs.version }}-windows-x64.exe"
+          --draft --generate-notes --title "MemTool v${{ steps.version.outputs.version }}"

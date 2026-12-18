@@ -149,3 +149,15 @@ pyinstaller MemTool.spec --noconfirm
 > 打包环境注意（本机 Python 3.10）：
 > - `dis` 模块 bug 需排除 `matplotlib / PIL / scipy / gi`（spec 已配置）
 > - `numpy` 需 1.x（requirements 已限制 `<2`）
+
+### 在 GitHub 上打包发布
+
+仓库自带 GitHub Actions 工作流（`.github/workflows/release.yml`），不需要在本机准备打包环境：
+
+1. 把 `gui.py` 的 `APP_VERSION` 改成新的版本号并提交；
+2. 推送同名的版本标签，例如 `git tag v2.9.0 && git push origin v2.9.0`；
+3. GitHub 会在 Windows 机器上安装依赖、跑逻辑测试、打包并对 exe 做启动检查，然后生成一个**草稿 Release**，
+   附带 `MemTool-v<版本号>-windows-x64.exe`；
+4. 在仓库的 Releases 页面下载试用，确认无误后点击发布。
+
+标签与 `APP_VERSION` 不一致时工作流会直接失败。也可以在 Actions 页面手动运行，产物保存在该次运行的 Artifacts 中，不会创建 Release。
